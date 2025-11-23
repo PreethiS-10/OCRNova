@@ -2,427 +2,320 @@ import streamlit as st
 import numpy as np
 import pandas as pd
 import re
-from typing import List, Dict, Any
-import io
-import base64
-from PIL import Image
-import fitz  # PyMuPDF
-import pytesseract
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.cluster import DBSCAN
-import plotly.express as px
-import plotly.graph_objects as go
+from typing import List, Dict, Any, Tuple
 from collections import Counter
-import tempfile
-import os
+import difflib
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+import plotly.graph_objects as go
+import plotly.express as px
 
 # Set page configuration
 st.set_page_config(
-    page_title="OCR Nova - Intelligent Document Processing",
-    page_icon="🔍",
+    page_title="OCR Nova - Text Correction Engine",
+    page_icon="🔧",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
 
-class TextSegmenter:
-    def __init__(self, mu=4.0, sigma=1.0, gamma=0.4, r=1.0):
-        self.mu = mu
-        self.sigma = sigma
-        self.gamma = gamma
-        self.r = r
-        self.sentences = []
-        self.sentence_words = []
+class TextNormalizer:
+    """Advanced text normalization and correction for OCR outputs"""
 
-    def preprocess_text(self, text: str) -> None:
-        """Preprocess text and split into sentences with word tokenization"""
-        self.sentences = []
-        self.sentence_words = []
+    def __init__(self):
+        # Common OCR character substitutions
+        self.char_corrections = {
+            '0': 'O', 'l': '1', 'I': '1', 'O': '0',
+            '5': 'S', 'S': '5', '8': 'B', 'B': '8',
+            '|': 'I', 'i': '1', 'Z': '2', '2': 'Z'
+        }
 
-        # Clean text
-        clean_text = re.sub(r'\n+', ' ', text)
-        clean_text = re.sub(r'\s+', ' ', clean_text)
+        # Common OCR word corrections
+        self.word_corrections = {
+            'teh': 'the', 'taht': 'that', 'recieve': 'receive',
+            'occured': 'occurred', 'untill': 'until', 'dont': "don't",
+            'cant': "can't", 'wont': "won't", 'adn': 'and'
+        }
+
+    def normalize_spacing(self, text: str) -> str:
+        """Fix inconsistent spacing"""
+        # Remove multiple spaces
+        text = re.sub(r'\s+', ' ', text)
+        # Fix spacing around punctuation
+        text = re.sub(r'\s+([.,;:!?])', r'\1', text)
+        text = re.sub(r'([.,;:!?])([A-Za-z])', r'\1 \2', text)
+        return text.strip()
+
+    def fix_line_breaks(self, text: str) -> str:
+        """Fix broken words across lines"""
+        # Remove hyphenation at line breaks
+        text = re.sub(r'-\s*\n\s*', '', text)
+        # Join broken words
+        text = re.sub(r'(\w+)\n(\w+)', r'\1\2', text)
+        return text
+
+    def correct_common_errors(self, text: str) -> str:
+        """Apply common OCR error corrections"""
+        words = text.split()
+        corrected_words = []
+
+        for word in words:
+            # Check if word needs correction
+            lower_word = word.lower()
+            if lower_word in self.word_corrections:
+                corrected_words.append(self.word_corrections[lower_word])
+            else:
+                corrected_words.append(word)
+
+        return ' '.join(corrected_words)
+
+    def remove_artifacts(self, text: str) -> str:
+        """Remove OCR artifacts and noise"""
+        # Remove single random characters
+        text = re.sub(r'\b[^\w\s]{1,2}\b', '', text)
+        # Remove repeated punctuation
+        text = re.sub(r'([.,;:!?])\1+', r'\1', text)
+        # Remove excessive newlines
+        text = re.sub(r'\n{3,}', '\n\n', text)
+        return text
+
+    def normalize(self, text: str) -> str:
+        """Apply all normalizations"""
+        text = self.fix_line_breaks(text)
+        text = self.remove_artifacts(text)
+        text = self.normalize_spacing(text)
+        text = self.correct_common_errors(text)
+        return text
+
+
+class IntelligentMerger:
+    """Merge multiple OCR readings intelligently"""
+
+    def __init__(self):
+        self.normalizer = TextNormalizer()
+
+    def calculate_text_similarity(self, text1: str, text2: str) -> float:
+        """Calculate similarity between two texts"""
+        # Use sequence matcher for character-level similarity
+        seq_matcher = difflib.SequenceMatcher(None, text1.lower(), text2.lower())
+        return seq_matcher.ratio()
+
+    def align_texts(self, texts: List[str]) -> List[List[str]]:
+        """Align multiple text versions for comparison"""
+        if not texts:
+            return []
 
         # Split into sentences
-        sentence_endings = r'[.!?]'
-        raw_sentences = re.split(sentence_endings, clean_text)
+        aligned = []
+        max_sentences = max(len(t.split('.')) for t in texts)
 
-        for sentence in raw_sentences:
-            sentence = sentence.strip()
-            if len(sentence) > 5:  # Minimum sentence length
-                self.sentences.append(sentence)
-
-                # Tokenize and clean words
-                words = []
-                for word in sentence.split():
-                    clean_word = re.sub(r'[^\w\s]', '', word.lower())
-                    if len(clean_word) > 1:  # Minimum word length
-                        words.append(clean_word)
-                self.sentence_words.append(words)
-
-    def calculate_similarity(self, words1: List[str], words2: List[str]) -> float:
-        """Calculate Jaccard similarity between two word lists"""
-        if not words1 or not words2:
-            return 0.0
-
-        set1 = set(words1)
-        set2 = set(words2)
-
-        intersection = len(set1.intersection(set2))
-        union = len(set1.union(set2))
-
-        return intersection / union if union > 0 else 0.0
-
-    def calculate_segment_density(self, start: int, end: int) -> float:
-        """Calculate normalized density for a text segment"""
-        if start > end:
-            return 0.0
-
-        segment_length = end - start + 1
-        if segment_length <= 0:
-            return 0.0
-
-        total_similarity = 0.0
-        comparisons = 0
-
-        for i in range(start, end + 1):
-            for j in range(i, end + 1):
-                if i == j:
-                    total_similarity += 1.0
+        for i in range(max_sentences):
+            sentence_group = []
+            for text in texts:
+                sentences = text.split('.')
+                if i < len(sentences):
+                    sentence_group.append(sentences[i].strip())
                 else:
-                    similarity = self.calculate_similarity(
-                        self.sentence_words[i],
-                        self.sentence_words[j]
-                    )
-                    total_similarity += similarity
-                comparisons += 1
+                    sentence_group.append("")
+            aligned.append(sentence_group)
 
-        density = total_similarity / comparisons if comparisons > 0 else 0.0
-        normalized_density = density / (segment_length ** self.r)
+        return aligned
 
-        return normalized_density
+    def vote_best_word(self, word_variants: List[str]) -> str:
+        """Choose the best word from multiple variants"""
+        # Remove empty strings
+        word_variants = [w for w in word_variants if w]
 
-    def segment_text(self) -> List[int]:
-        """Perform text segmentation using dynamic programming"""
-        T = len(self.sentences)
-        if T == 0:
-            return []
-        if T == 1:
-            return [-1, 0]
+        if not word_variants:
+            return ""
 
-        # Initialize DP arrays
-        C = [float('inf')] * T  # Minimum cost
-        prev = [-1] * T  # Previous boundary
+        # Count occurrences
+        word_counts = Counter(word_variants)
 
-        C[0] = 0.0
+        # If there's a clear majority, use it
+        most_common = word_counts.most_common(1)[0]
+        if most_common[1] > len(word_variants) / 2:
+            return most_common[0]
 
-        for t in range(T):
-            for s in range(t + 1):
-                segment_length = t - s + 1
+        # Otherwise, choose the longest/most complete word
+        return max(word_variants, key=len)
 
-                # Length cost
-                length_cost = (self.gamma *
-                               (segment_length - self.mu) ** 2 /
-                               (2.0 * self.sigma ** 2))
+    def merge_texts(self, texts: List[str], sources: List[str]) -> Dict[str, Any]:
+        """Merge multiple OCR readings into best version"""
+        if not texts:
+            return {'merged_text': '', 'confidence': 0, 'sources': []}
 
-                # Similarity cost
-                density = self.calculate_segment_density(s, t)
-                similarity_cost = (1.0 - self.gamma) * (1.0 - density)
+        # Normalize all texts
+        normalized_texts = [self.normalizer.normalize(t) for t in texts]
 
-                # Total cost
-                previous_cost = 0.0 if s == 0 else C[s - 1]
-                total_cost = previous_cost + length_cost + similarity_cost
+        # Find the longest text as base
+        base_idx = np.argmax([len(t) for t in normalized_texts])
+        base_text = normalized_texts[base_idx]
 
-                if total_cost < C[t]:
-                    C[t] = total_cost
-                    prev[t] = s - 1
+        # Word-level merging
+        base_words = base_text.split()
 
-        # Extract boundaries
-        boundaries = []
-        current = T - 1
+        # Compare with other versions
+        all_word_variants = [[] for _ in range(len(base_words))]
 
-        boundaries.append(current)
-        while current >= 0 and prev[current] >= 0:
-            boundaries.append(prev[current])
-            current = prev[current]
-        boundaries.append(-1)
+        for text in normalized_texts:
+            words = text.split()
+            for i, word in enumerate(words):
+                if i < len(all_word_variants):
+                    all_word_variants[i].append(word)
 
-        boundaries.reverse()
-        return boundaries
+        # Vote for best words
+        merged_words = []
+        confidence_scores = []
 
-    def get_segmented_text(self, boundaries: List[int]) -> List[str]:
-        """Convert boundaries to segmented text"""
-        segments = []
+        for variants in all_word_variants:
+            if variants:
+                best_word = self.vote_best_word(variants)
+                merged_words.append(best_word)
+                # Confidence based on agreement
+                agreement = variants.count(best_word) / len(variants)
+                confidence_scores.append(agreement)
 
-        for i in range(len(boundaries) - 1):
-            start = boundaries[i] + 1
-            end = boundaries[i + 1]
+        merged_text = ' '.join(merged_words)
+        avg_confidence = np.mean(confidence_scores) if confidence_scores else 0
 
-            if start <= end:
-                segment = " ".join(self.sentences[start:end + 1])
-                segments.append(segment)
+        return {
+            'merged_text': merged_text,
+            'confidence': avg_confidence * 100,
+            'sources': sources,
+            'num_variants': len(texts),
+            'improvements': self._calculate_improvements(texts, merged_text)
+        }
 
-        return segments
+    def _calculate_improvements(self, original_texts: List[str], merged_text: str) -> Dict:
+        """Calculate improvement metrics"""
+        improvements = {
+            'length_increase': 0,
+            'completeness': 0,
+            'consistency': 0
+        }
 
-    def segment(self, text: str) -> List[str]:
-        """Main segmentation method"""
-        self.preprocess_text(text)
-        boundaries = self.segment_text()
-        return self.get_segmented_text(boundaries)
+        if original_texts:
+            avg_original_length = np.mean([len(t) for t in original_texts])
+            improvements['length_increase'] = len(merged_text) - avg_original_length
+            improvements['completeness'] = len(merged_text) / max([len(t) for t in original_texts]) * 100
+
+        return improvements
 
 
-class OCRProcessor:
+class OCRCorrector:
+    """Main OCR correction and consolidation engine"""
+
     def __init__(self):
-        self.supported_formats = ['.jpg', '.jpeg', '.png', '.pdf', '.tiff', '.bmp']
+        self.normalizer = TextNormalizer()
+        self.merger = IntelligentMerger()
+        self.ocr_readings = []
+        self.corrected_results = []
 
-    def extract_text_from_image(self, image_file) -> Dict[str, Any]:
-        """Extract text from image using Tesseract OCR"""
-        try:
-            # Open image
-            image = Image.open(image_file)
-
-            # Perform OCR
-            text = pytesseract.image_to_string(image)
-
-            # Get confidence data
-            data = pytesseract.image_to_data(image, output_type=pytesseract.Output.DICT)
-            confidences = [int(conf) for conf in data['conf'] if int(conf) > 0]
-            avg_confidence = np.mean(confidences) if confidences else 0
-
-            return {
-                'text': text.strip(),
-                'confidence': avg_confidence,
-                'word_count': len(text.split()),
-                'character_count': len(text),
-                'language': 'eng'  # Default, can be extended
-            }
-        except Exception as e:
-            return {'error': str(e)}
-
-    def extract_text_from_pdf(self, pdf_file) -> Dict[str, Any]:
-        """Extract text from PDF file"""
-        try:
-            # Save uploaded file temporarily
-            with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp_file:
-                tmp_file.write(pdf_file.getvalue())
-                tmp_path = tmp_file.name
-
-            # Extract text from PDF
-            doc = fitz.open(tmp_path)
-            full_text = ""
-            page_texts = []
-            total_confidence = 0
-            page_count = 0
-
-            for page_num in range(len(doc)):
-                page = doc.load_page(page_num)
-                text = page.get_text()
-                full_text += text + "\n"
-                page_texts.append({
-                    'page_number': page_num + 1,
-                    'text': text,
-                    'word_count': len(text.split())
-                })
-                page_count += 1
-
-            doc.close()
-
-            # Clean up temporary file
-            os.unlink(tmp_path)
-
-            return {
-                'text': full_text.strip(),
-                'confidence': 85.0,  # PDF text extraction is generally reliable
-                'word_count': len(full_text.split()),
-                'character_count': len(full_text),
-                'page_count': page_count,
-                'pages': page_texts
-            }
-        except Exception as e:
-            return {'error': str(e)}
-
-
-class OCRNova:
-    def __init__(self):
-        self.segmenter = TextSegmenter()
-        self.ocr_processor = OCRProcessor()
-        self.ocr_results = []
-        self.clustered_data = {}
-
-    def add_ocr_result(self, text: str, source: str = "unknown", confidence: float = 1.0,
-                       file_type: str = "image", metadata: Dict = None):
-        """Add OCR result with metadata"""
-        self.ocr_results.append({
-            'text': text,
+    def add_ocr_reading(self, text: str, source: str, confidence: float = 0.0):
+        """Add a new OCR reading"""
+        self.ocr_readings.append({
+            'original_text': text,
+            'normalized_text': self.normalizer.normalize(text),
             'source': source,
             'confidence': confidence,
-            'file_type': file_type,
-            'metadata': metadata or {},
-            'timestamp': len(self.ocr_results),
-            'id': f"doc_{len(self.ocr_results)}_{hash(text) % 10000:04d}"
+            'word_count': len(text.split()),
+            'char_count': len(text)
         })
 
-    def process_uploaded_file(self, uploaded_file) -> Dict[str, Any]:
-        """Process uploaded file and extract text"""
-        file_type = uploaded_file.type
-        file_name = uploaded_file.name
+    def cluster_similar_readings(self, similarity_threshold: float = 0.6) -> List[List[int]]:
+        """Group similar OCR readings together"""
+        if len(self.ocr_readings) < 2:
+            return [[0]] if self.ocr_readings else []
 
-        if file_type.startswith('image/'):
-            result = self.ocr_processor.extract_text_from_image(uploaded_file)
-            result['file_type'] = 'image'
-        elif file_type == 'application/pdf':
-            result = self.ocr_processor.extract_text_from_pdf(uploaded_file)
-            result['file_type'] = 'pdf'
-        else:
-            return {'error': f'Unsupported file type: {file_type}'}
+        # Calculate similarity matrix
+        texts = [reading['normalized_text'] for reading in self.ocr_readings]
+        n = len(texts)
+        similarity_matrix = np.zeros((n, n))
 
-        result['file_name'] = file_name
-        return result
+        for i in range(n):
+            for j in range(i, n):
+                sim = self.merger.calculate_text_similarity(texts[i], texts[j])
+                similarity_matrix[i][j] = sim
+                similarity_matrix[j][i] = sim
 
-    def cluster_similar_information(self, similarity_threshold: float = 0.3) -> Dict[str, Any]:
-        """Cluster similar information across all OCR results"""
-        if not self.ocr_results:
-            return {}
+        # Simple clustering based on similarity
+        clusters = []
+        used = set()
 
-        # Extract text from all OCR results
-        all_texts = [result['text'] for result in self.ocr_results]
-
-        # Use TF-IDF for text vectorization
-        vectorizer = TfidfVectorizer(
-            max_features=1000,
-            stop_words='english',
-            ngram_range=(1, 2),
-            min_df=1,
-            max_df=0.9
-        )
-
-        try:
-            tfidf_matrix = vectorizer.fit_transform(all_texts)
-
-            # Use DBSCAN for clustering
-            clustering = DBSCAN(
-                eps=similarity_threshold,
-                min_samples=1,
-                metric='cosine'
-            ).fit(tfidf_matrix)
-
-            # Organize results by cluster
-            clusters = {}
-            for i, label in enumerate(clustering.labels_):
-                if label not in clusters:
-                    clusters[label] = []
-
-                clusters[label].append({
-                    'id': self.ocr_results[i]['id'],
-                    'text': self.ocr_results[i]['text'],
-                    'source': self.ocr_results[i]['source'],
-                    'confidence': self.ocr_results[i]['confidence'],
-                    'file_type': self.ocr_results[i]['file_type'],
-                    'metadata': self.ocr_results[i]['metadata'],
-                    'cluster_id': label
-                })
-
-            self.clustered_data = clusters
-            return clusters
-
-        except Exception as e:
-            st.error(f"Clustering error: {e}")
-            # Fallback: group by simple text similarity
-            return self._fallback_clustering()
-
-    def _fallback_clustering(self) -> Dict[str, Any]:
-        """Fallback clustering using simple text similarity"""
-        clusters = {}
-        current_cluster = 0
-
-        for i, result in enumerate(self.ocr_results):
-            if i == 0:
-                clusters[current_cluster] = [result]
+        for i in range(n):
+            if i in used:
                 continue
 
-            # Simple similarity check
-            text1 = result['text'].lower()
-            added_to_cluster = False
+            cluster = [i]
+            used.add(i)
 
-            for cluster_id, cluster_results in clusters.items():
-                cluster_text = cluster_results[0]['text'].lower()
+            for j in range(i + 1, n):
+                if j not in used and similarity_matrix[i][j] >= similarity_threshold:
+                    cluster.append(j)
+                    used.add(j)
 
-                # Simple word overlap similarity
-                words1 = set(text1.split())
-                words2 = set(cluster_text.split())
-
-                similarity = len(words1.intersection(words2)) / len(words1.union(words2)) if words1.union(words2) else 0
-
-                if similarity > 0.3:
-                    clusters[cluster_id].append(result)
-                    added_to_cluster = True
-                    break
-
-            if not added_to_cluster:
-                current_cluster += 1
-                clusters[current_cluster] = [result]
+            clusters.append(cluster)
 
         return clusters
 
-    def get_consolidated_output(self) -> str:
-        """Generate consolidated output from clustered data"""
-        if not self.clustered_data:
-            return "No data to consolidate"
+    def process_and_correct(self, similarity_threshold: float = 0.6) -> List[Dict]:
+        """Process all readings and produce corrected outputs"""
+        clusters = self.cluster_similar_readings(similarity_threshold)
+        self.corrected_results = []
 
-        consolidated = "OCR Nova - Consolidated Results\n"
-        consolidated += "=" * 50 + "\n\n"
+        for cluster_id, cluster_indices in enumerate(clusters):
+            # Get all readings in this cluster
+            cluster_texts = [self.ocr_readings[i]['original_text'] for i in cluster_indices]
+            cluster_sources = [self.ocr_readings[i]['source'] for i in cluster_indices]
+            cluster_confidences = [self.ocr_readings[i]['confidence'] for i in cluster_indices]
 
-        for cluster_id, results in self.clustered_data.items():
-            consolidated += f"📁 Cluster {cluster_id} ({len(results)} documents):\n"
-            consolidated += "-" * 50 + "\n"
+            # Merge the readings
+            merged_result = self.merger.merge_texts(cluster_texts, cluster_sources)
 
-            # Use the highest confidence result as representative
-            best_result = max(results, key=lambda x: x['confidence'])
-            consolidated += f"🏆 Best Version: {best_result['text']}\n"
-            consolidated += f"📊 Confidence: {best_result['confidence']:.1f}%\n"
-            consolidated += f"📎 Sources: {', '.join(set(r['source'] for r in results))}\n\n"
+            # Add cluster information
+            merged_result['cluster_id'] = cluster_id
+            merged_result['original_readings'] = [
+                {
+                    'text': self.ocr_readings[i]['original_text'],
+                    'source': self.ocr_readings[i]['source'],
+                    'confidence': self.ocr_readings[i]['confidence']
+                }
+                for i in cluster_indices
+            ]
+            merged_result['avg_original_confidence'] = np.mean(cluster_confidences)
 
-            # Show all variations
-            consolidated += "All variations in this cluster:\n"
-            for i, result in enumerate(results):
-                consolidated += f"  {i + 1}. 📄 [{result['source']}] {result['text'][:100]}"
-                if len(result['text']) > 100:
-                    consolidated += "..."
-                consolidated += f" (Confidence: {result['confidence']:.1f}%)\n"
-            consolidated += "\n"
+            self.corrected_results.append(merged_result)
 
-        return consolidated
+        return self.corrected_results
 
-    def get_statistics(self) -> Dict[str, Any]:
-        """Get statistics about processed documents"""
-        if not self.ocr_results:
+    def get_statistics(self) -> Dict:
+        """Get processing statistics"""
+        if not self.ocr_readings:
             return {}
 
-        total_docs = len(self.ocr_results)
-        total_words = sum(len(result['text'].split()) for result in self.ocr_results)
-        total_chars = sum(len(result['text']) for result in self.ocr_results)
-        avg_confidence = np.mean([result['confidence'] for result in self.ocr_results])
+        total_readings = len(self.ocr_readings)
+        total_clusters = len(self.corrected_results)
 
-        file_types = Counter(result['file_type'] for result in self.ocr_results)
-        clusters_count = len(self.clustered_data) if self.clustered_data else 0
+        avg_confidence_before = np.mean([r['confidence'] for r in self.ocr_readings])
+        avg_confidence_after = np.mean(
+            [r['confidence'] for r in self.corrected_results]) if self.corrected_results else 0
 
         return {
-            'total_documents': total_docs,
-            'total_words': total_words,
-            'total_characters': total_chars,
-            'average_confidence': avg_confidence,
-            'file_types': dict(file_types),
-            'clusters_count': clusters_count
+            'total_readings': total_readings,
+            'total_clusters': total_clusters,
+            'reduction_rate': (1 - total_clusters / total_readings) * 100 if total_readings > 0 else 0,
+            'avg_confidence_before': avg_confidence_before,
+            'avg_confidence_after': avg_confidence_after,
+            'confidence_improvement': avg_confidence_after - avg_confidence_before
         }
 
 
 # Initialize session state
-if 'ocr_nova' not in st.session_state:
-    st.session_state.ocr_nova = OCRNova()
-if 'processed_files' not in st.session_state:
-    st.session_state.processed_files = []
-if 'clusters' not in st.session_state:
-    st.session_state.clusters = {}
+if 'corrector' not in st.session_state:
+    st.session_state.corrector = OCRCorrector()
+if 'processed' not in st.session_state:
+    st.session_state.processed = False
 
 
 def main():
@@ -435,252 +328,289 @@ def main():
         text-align: center;
         margin-bottom: 2rem;
     }
-    .stats-card {
-        background-color: #f0f2f6;
+    .reading-card {
+        background-color: #fff3cd;
         padding: 1rem;
-        border-radius: 10px;
+        border-radius: 8px;
+        border-left: 4px solid #ffc107;
         margin: 0.5rem 0;
     }
-    .cluster-card {
-        background-color: #e8f4fd;
+    .corrected-card {
+        background-color: #d4edda;
         padding: 1rem;
-        border-radius: 10px;
+        border-radius: 8px;
+        border-left: 4px solid #28a745;
         margin: 0.5rem 0;
-        border-left: 4px solid #1f77b4;
+    }
+    .improvement-badge {
+        background-color: #28a745;
+        color: white;
+        padding: 0.25rem 0.5rem;
+        border-radius: 4px;
+        font-size: 0.85rem;
     }
     </style>
     """, unsafe_allow_html=True)
 
     # Header
-    st.markdown('<h1 class="main-header">🔍 OCR Nova - Intelligent Document Processing</h1>', unsafe_allow_html=True)
+    st.markdown('<h1 class="main-header">🔧 OCR Nova - Text Correction Engine</h1>', unsafe_allow_html=True)
+    st.markdown("### Transform uneven OCR readings into clean, accurate text")
 
     # Sidebar
     with st.sidebar:
-        st.header("⚙️ Configuration")
+        st.header("⚙️ Settings")
 
-        st.subheader("OCR Settings")
-        ocr_language = st.selectbox("OCR Language", ["eng", "fra", "deu", "spa", "ita"], index=0)
-
-        st.subheader("Segmentation Parameters")
-        mu = st.slider("μ (Target Length)", 2.0, 10.0, 4.0, 0.1)
-        sigma = st.slider("σ (Length Deviation)", 0.1, 5.0, 1.0, 0.1)
-        gamma = st.slider("γ (Length Weight)", 0.0, 1.0, 0.4, 0.05)
-        r_param = st.slider("r (Density Power)", 0.1, 3.0, 1.0, 0.1)
-
-        st.subheader("Clustering Settings")
-        similarity_threshold = st.slider("Similarity Threshold", 0.1, 0.9, 0.3, 0.05)
-
-        # Update segmenter parameters
-        st.session_state.ocr_nova.segmenter.mu = mu
-        st.session_state.ocr_nova.segmenter.sigma = sigma
-        st.session_state.ocr_nova.segmenter.gamma = gamma
-        st.session_state.ocr_nova.segmenter.r = r_param
-
-        st.markdown("---")
-        st.info("""
-        **How to use:**
-        1. Upload documents (images/PDFs)
-        2. Process files with OCR
-        3. Cluster similar information
-        4. View consolidated results
-        """)
-
-    # Main content area
-    col1, col2 = st.columns([2, 1])
-
-    with col1:
-        st.header("📤 Document Upload")
-
-        # File uploader
-        uploaded_files = st.file_uploader(
-            "Upload documents for OCR processing",
-            type=['jpg', 'jpeg', 'png', 'pdf', 'tiff', 'bmp'],
-            accept_multiple_files=True,
-            help="Supported formats: JPG, PNG, PDF, TIFF, BMP"
+        similarity_threshold = st.slider(
+            "Similarity Threshold",
+            min_value=0.1,
+            max_value=1.0,
+            value=0.6,
+            step=0.05,
+            help="Higher values require more similarity to group readings together"
         )
 
-        if uploaded_files:
-            st.success(f"📁 {len(uploaded_files)} file(s) ready for processing")
+        st.markdown("---")
 
-            # Process files button
-            if st.button("🚀 Process Files with OCR", type="primary"):
-                with st.spinner("Processing documents with OCR..."):
-                    for uploaded_file in uploaded_files:
-                        if uploaded_file.name not in [f['name'] for f in st.session_state.processed_files]:
-                            # Process file
-                            result = st.session_state.ocr_nova.process_uploaded_file(uploaded_file)
-
-                            if 'error' not in result:
-                                # Add to OCR Nova
-                                st.session_state.ocr_nova.add_ocr_result(
-                                    text=result['text'],
-                                    source=uploaded_file.name,
-                                    confidence=result['confidence'],
-                                    file_type=result['file_type'],
-                                    metadata={
-                                        'word_count': result.get('word_count', 0),
-                                        'character_count': result.get('character_count', 0),
-                                        'page_count': result.get('page_count', 1)
-                                    }
-                                )
-
-                                # Track processed files
-                                st.session_state.processed_files.append({
-                                    'name': uploaded_file.name,
-                                    'type': uploaded_file.type,
-                                    'size': uploaded_file.size,
-                                    'confidence': result['confidence']
-                                })
-
-                    st.success("✅ All files processed successfully!")
-
-    with col2:
-        st.header("📊 Statistics")
-
-        stats = st.session_state.ocr_nova.get_statistics()
+        st.subheader("📊 Quick Stats")
+        stats = st.session_state.corrector.get_statistics()
         if stats:
-            st.metric("Total Documents", stats['total_documents'])
-            st.metric("Total Words", stats['total_words'])
-            st.metric("Average Confidence", f"{stats['average_confidence']:.1f}%")
-            st.metric("Clusters Found", stats.get('clusters_count', 0))
+            st.metric("Total Readings", stats['total_readings'])
+            st.metric("Clusters Found", stats['total_clusters'])
+            st.metric("Reduction Rate", f"{stats['reduction_rate']:.1f}%")
+            st.metric("Confidence Gain", f"+{stats['confidence_improvement']:.1f}%")
 
-            # File type distribution
-            if stats['file_types']:
-                st.subheader("File Types")
-                for file_type, count in stats['file_types'].items():
-                    st.write(f"{file_type.upper()}: {count}")
-        else:
-            st.info("No documents processed yet")
+        st.markdown("---")
 
-    # Processed files section
-    if st.session_state.processed_files:
-        st.header("📋 Processed Documents")
+        if st.button("🗑️ Clear All Data", type="secondary"):
+            st.session_state.corrector = OCRCorrector()
+            st.session_state.processed = False
+            st.rerun()
 
-        # Display processed files in a table
-        files_df = pd.DataFrame(st.session_state.processed_files)
-        st.dataframe(files_df, use_container_width=True)
+    # Main content
+    tab1, tab2, tab3, tab4 = st.tabs(["📝 Input OCR Readings", "🔍 Process & Correct", "📊 Results Analysis", "🎯 Demo"])
 
-        # Clustering section
+    with tab1:
+        st.header("Add OCR Readings")
+        st.info("💡 Add multiple OCR readings of the same document from different sources or scans")
+
         col1, col2 = st.columns([3, 1])
 
-        with col2:
-            if st.button("🔍 Cluster Similar Information", type="primary"):
-                with st.spinner("Clustering similar information..."):
-                    st.session_state.clusters = st.session_state.ocr_nova.cluster_similar_information(
-                        similarity_threshold=similarity_threshold
-                    )
-                    st.success(f"✅ Created {len(st.session_state.clusters)} clusters!")
-
         with col1:
-            if st.session_state.clusters:
-                st.header("📂 Clustered Results")
+            ocr_text = st.text_area(
+                "OCR Text",
+                height=150,
+                placeholder="Paste OCR output here..."
+            )
 
-                # Display clusters
-                for cluster_id, documents in st.session_state.clusters.items():
-                    with st.expander(f"Cluster {cluster_id} - {len(documents)} documents", expanded=True):
-                        # Best document in cluster
-                        best_doc = max(documents, key=lambda x: x['confidence'])
-                        st.markdown(f"**Best Version (Confidence: {best_doc['confidence']:.1f}%):**")
-                        st.info(best_doc['text'])
+        with col2:
+            source_name = st.text_input("Source Name",
+                                        value=f"Reading {len(st.session_state.corrector.ocr_readings) + 1}")
+            confidence = st.slider("Confidence", 0, 100, 85)
 
-                        # All documents in cluster
-                        st.markdown("**All Documents:**")
-                        for doc in documents:
-                            col1, col2 = st.columns([3, 1])
-                            with col1:
-                                st.write(f"📄 {doc['source']}: {doc['text'][:150]}...")
-                            with col2:
-                                st.write(f"Confidence: {doc['confidence']:.1f}%")
+            if st.button("➕ Add Reading", type="primary"):
+                if ocr_text.strip():
+                    st.session_state.corrector.add_ocr_reading(
+                        ocr_text,
+                        source_name,
+                        confidence
+                    )
+                    st.success(f"✅ Added reading from '{source_name}'")
+                    st.rerun()
+
+        # Display current readings
+        if st.session_state.corrector.ocr_readings:
+            st.subheader(f"📚 Current Readings ({len(st.session_state.corrector.ocr_readings)})")
+
+            for i, reading in enumerate(st.session_state.corrector.ocr_readings):
+                with st.expander(f"📄 {reading['source']} - Confidence: {reading['confidence']:.0f}%"):
+                    st.markdown(f"**Original Text:**")
+                    st.text(reading['original_text'][:500] + "..." if len(reading['original_text']) > 500 else reading[
+                        'original_text'])
+                    st.markdown(f"**Normalized Text:**")
+                    st.text(
+                        reading['normalized_text'][:500] + "..." if len(reading['normalized_text']) > 500 else reading[
+                            'normalized_text'])
+                    st.caption(f"Words: {reading['word_count']} | Characters: {reading['char_count']}")
+
+    with tab2:
+        st.header("Process and Correct OCR Readings")
+
+        if not st.session_state.corrector.ocr_readings:
+            st.warning("⚠️ Please add OCR readings first in the 'Input OCR Readings' tab")
+        else:
+            col1, col2 = st.columns([1, 3])
+
+            with col1:
+                if st.button("🚀 Process All Readings", type="primary", use_container_width=True):
+                    with st.spinner("Processing and correcting OCR readings..."):
+                        st.session_state.corrector.process_and_correct(similarity_threshold)
+                        st.session_state.processed = True
+                    st.success("✅ Processing complete!")
+                    st.rerun()
+
+            with col2:
+                st.info(
+                    f"Will process {len(st.session_state.corrector.ocr_readings)} readings with similarity threshold of {similarity_threshold}")
+
+            # Show results
+            if st.session_state.processed and st.session_state.corrector.corrected_results:
+                st.markdown("---")
+                st.subheader("✨ Corrected Results")
+
+                for result in st.session_state.corrector.corrected_results:
+                    with st.container():
+                        col1, col2, col3 = st.columns([3, 1, 1])
+
+                        with col1:
+                            st.markdown(f"### 📋 Cluster {result['cluster_id'] + 1}")
+                        with col2:
+                            st.markdown(
+                                f"<span class='improvement-badge'>Confidence: {result['confidence']:.1f}%</span>",
+                                unsafe_allow_html=True)
+                        with col3:
+                            st.markdown(f"<span class='improvement-badge'>{result['num_variants']} sources</span>",
+                                        unsafe_allow_html=True)
+
+                        # Corrected text
+                        st.markdown("**🎯 Corrected Text:**")
+                        st.markdown(f"<div class='corrected-card'>{result['merged_text']}</div>",
+                                    unsafe_allow_html=True)
+
+                        # Original readings comparison
+                        with st.expander("📖 View Original Readings"):
+                            for orig in result['original_readings']:
+                                st.markdown(f"**Source: {orig['source']}** (Confidence: {orig['confidence']:.0f}%)")
+                                st.markdown(f"<div class='reading-card'>{orig['text']}</div>", unsafe_allow_html=True)
+
+                        # Improvements
+                        st.caption(f"Sources: {', '.join(result['sources'])}")
 
                         st.markdown("---")
 
-                # Consolidated output
-                st.header("🎯 Consolidated Output")
-                consolidated_text = st.session_state.ocr_nova.get_consolidated_output()
-                st.text_area("Consolidated Results", consolidated_text, height=300)
+                # Download results
+                consolidated_text = "\n\n".join([
+                    f"Cluster {r['cluster_id'] + 1}:\n{r['merged_text']}\n(Confidence: {r['confidence']:.1f}%, Sources: {', '.join(r['sources'])})"
+                    for r in st.session_state.corrector.corrected_results
+                ])
 
-                # Download button for consolidated results
                 st.download_button(
-                    label="📥 Download Consolidated Results",
+                    label="📥 Download Corrected Text",
                     data=consolidated_text,
-                    file_name="ocr_nova_consolidated_results.txt",
+                    file_name="ocr_corrected_output.txt",
                     mime="text/plain"
                 )
 
-                # Visualization
-                st.header("📈 Cluster Visualization")
+    with tab3:
+        st.header("Results Analysis")
 
-                # Prepare data for visualization
-                cluster_sizes = [len(docs) for docs in st.session_state.clusters.values()]
-                cluster_ids = list(st.session_state.clusters.keys())
+        if not st.session_state.processed:
+            st.info("Process OCR readings first to see analysis")
+        else:
+            stats = st.session_state.corrector.get_statistics()
 
-                # Create bar chart
-                fig = go.Figure(data=[
-                    go.Bar(
-                        x=cluster_ids,
-                        y=cluster_sizes,
-                        marker_color='lightblue',
-                        text=cluster_sizes,
-                        textposition='auto',
-                    )
-                ])
+            col1, col2, col3 = st.columns(3)
 
-                fig.update_layout(
-                    title="Cluster Sizes",
-                    xaxis_title="Cluster ID",
-                    yaxis_title="Number of Documents",
-                    showlegend=False
+            with col1:
+                st.metric("Original Readings", stats['total_readings'])
+                st.metric("After Clustering", stats['total_clusters'])
+
+            with col2:
+                st.metric("Reduction Rate", f"{stats['reduction_rate']:.1f}%")
+                st.metric("Space Saved", f"{int(stats['reduction_rate'])}%")
+
+            with col3:
+                st.metric("Confidence Before", f"{stats['avg_confidence_before']:.1f}%")
+                st.metric("Confidence After", f"{stats['avg_confidence_after']:.1f}%",
+                          delta=f"+{stats['confidence_improvement']:.1f}%")
+
+            # Visualization
+            st.subheader("📈 Processing Visualization")
+
+            # Cluster sizes
+            cluster_sizes = [len(r['original_readings']) for r in st.session_state.corrector.corrected_results]
+
+            fig = go.Figure(data=[
+                go.Bar(
+                    x=[f"Cluster {i + 1}" for i in range(len(cluster_sizes))],
+                    y=cluster_sizes,
+                    marker_color='lightblue',
+                    text=cluster_sizes,
+                    textposition='auto',
+                )
+            ])
+
+            fig.update_layout(
+                title="Number of Readings per Cluster",
+                xaxis_title="Cluster",
+                yaxis_title="Number of Readings",
+                showlegend=False
+            )
+
+            st.plotly_chart(fig, use_container_width=True)
+
+            # Confidence comparison
+            if st.session_state.corrector.corrected_results:
+                fig2 = go.Figure()
+
+                for result in st.session_state.corrector.corrected_results:
+                    original_confs = [r['confidence'] for r in result['original_readings']]
+                    fig2.add_trace(go.Box(
+                        y=original_confs,
+                        name=f"Cluster {result['cluster_id'] + 1} (Before)",
+                        boxmean='sd'
+                    ))
+
+                fig2.update_layout(
+                    title="Confidence Distribution by Cluster",
+                    yaxis_title="Confidence (%)",
+                    showlegend=True
                 )
 
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig2, use_container_width=True)
 
-    # Sample data for demonstration
-    with st.expander("🎯 Quick Demo with Sample Data"):
-        st.info("Try OCR Nova with sample text to see how it works!")
+    with tab4:
+        st.header("🎯 Quick Demo")
+        st.info("Try OCR Nova with sample data that simulates imperfect OCR readings")
 
-        sample_text = st.text_area(
-            "Sample OCR Results (one per line):",
-            """Invoice #12345: Total amount due $1,250.00 due Jan 15 2024
-INV-12345: Payment of $1250.00 required by January 15 2024
-Receipt: Customer John Smith purchased 3 items totaling $89.99
-Sales Slip: J Smith bought 3 products for $89.99 today
-Meeting notes: Project deadline extended to March 30 2024
-Team memo: Deadline moved to March 30 2024 for final delivery"""
-        )
+        sample_data = [
+            {
+                'text': "Invoice #12345: Total amount due $1,250.00 due Jan 15 2024",
+                'source': "Scan A",
+                'confidence': 92
+            },
+            {
+                'text': "INV-12345: Total arnount due $ 1250.00 due January l5 2024",
+                'source': "Scan B",
+                'confidence': 78
+            },
+            {
+                'text': "lnvoice # 12345: Total amount due $1,25O.00 due Jan 15 2O24",
+                'source': "Scan C",
+                'confidence': 85
+            }
+        ]
 
-        if st.button("Process Sample Data"):
+        st.markdown("**Sample OCR Readings (with common OCR errors):**")
+        for sample in sample_data:
+            st.markdown(f"- **{sample['source']}** ({sample['confidence']}%): `{sample['text']}`")
+
+        if st.button("🎮 Load and Process Demo Data"):
             # Clear existing data
-            st.session_state.ocr_nova.ocr_results = []
-            st.session_state.processed_files = []
+            st.session_state.corrector = OCRCorrector()
 
-            # Add sample data
-            lines = sample_text.strip().split('\n')
-            for i, line in enumerate(lines):
-                if ':' in line:
-                    source, text = line.split(':', 1)
-                    source = source.strip()
-                    text = text.strip()
-                else:
-                    source = f"Sample Doc {i + 1}"
-                    text = line.strip()
-
-                st.session_state.ocr_nova.add_ocr_result(
-                    text=text,
-                    source=source,
-                    confidence=95.0,
-                    file_type="text",
-                    metadata={'sample': True}
+            # Add sample readings
+            for sample in sample_data:
+                st.session_state.corrector.add_ocr_reading(
+                    sample['text'],
+                    sample['source'],
+                    sample['confidence']
                 )
-                st.session_state.processed_files.append({
-                    'name': source,
-                    'type': 'text/sample',
-                    'size': len(text),
-                    'confidence': 95.0
-                })
 
-            # Auto-cluster
-            st.session_state.clusters = st.session_state.ocr_nova.cluster_similar_information()
-            st.success("Sample data processed and clustered!")
+            # Process
+            st.session_state.corrector.process_and_correct(similarity_threshold)
+            st.session_state.processed = True
+
+            st.success("✅ Demo data loaded and processed!")
             st.rerun()
 
 
