@@ -9,6 +9,25 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 import plotly.graph_objects as go
 import plotly.express as px
+from PIL import Image
+import io
+import tempfile
+import os
+
+# OCR libraries
+try:
+    import pytesseract
+
+    TESSERACT_AVAILABLE = True
+except ImportError:
+    TESSERACT_AVAILABLE = False
+
+try:
+    import fitz  # PyMuPDF
+
+    PYMUPDF_AVAILABLE = True
+except ImportError:
+    PYMUPDF_AVAILABLE = False
 
 # Set page configuration
 st.set_page_config(
@@ -319,6 +338,13 @@ if 'processed' not in st.session_state:
 
 
 def main():
+    # Check for required libraries
+    if not TESSERACT_AVAILABLE:
+        st.sidebar.warning(
+            "⚠️ pytesseract not installed. Image OCR will not work. Install with: pip install pytesseract")
+    if not PYMUPDF_AVAILABLE:
+        st.sidebar.warning("⚠️ PyMuPDF not installed. PDF processing will not work. Install with: pip install PyMuPDF")
+
     # Custom CSS
     st.markdown("""
     <style>
@@ -360,6 +386,34 @@ def main():
     with st.sidebar:
         st.header("⚙️ Settings")
 
+        # Show library status
+        st.subheader("📦 OCR Libraries")
+        if TESSERACT_AVAILABLE:
+            st.success("✅ Tesseract OCR")
+        else:
+            st.error("❌ Tesseract OCR")
+
+        if PYMUPDF_AVAILABLE:
+            st.success("✅ PyMuPDF (PDF)")
+        else:
+            st.error("❌ PyMuPDF (PDF)")
+
+        if not TESSERACT_AVAILABLE or not PYMUPDF_AVAILABLE:
+            with st.expander("📥 Installation Guide"):
+                st.markdown("""
+                **Install Required Libraries:**
+                ```bash
+                pip install pytesseract PyMuPDF Pillow
+                ```
+
+                **Install Tesseract Engine:**
+                - **Windows**: Download from [GitHub](https://github.com/UB-Mannheim/tesseract/wiki)
+                - **Mac**: `brew install tesseract`
+                - **Linux**: `sudo apt-get install tesseract-ocr`
+                """)
+
+        st.markdown("---")
+
         similarity_threshold = st.slider(
             "Similarity Threshold",
             min_value=0.1,
@@ -391,31 +445,145 @@ def main():
 
     with tab1:
         st.header("Add OCR Readings")
-        st.info("💡 Add multiple OCR readings of the same document from different sources or scans")
+        st.info("💡 Upload documents or paste OCR text - support for images and PDFs with automatic OCR")
 
-        col1, col2 = st.columns([3, 1])
+        # Add input method selector
+        input_method = st.radio(
+            "Input Method:",
+            ["📁 Upload Files (Auto OCR)", "📝 Paste Text Manually"],
+            horizontal=True
+        )
 
-        with col1:
-            ocr_text = st.text_area(
-                "OCR Text",
-                height=150,
-                placeholder="Paste OCR output here..."
-            )
+        if input_method == "📁 Upload Files (Auto OCR)":
+            st.markdown("### Upload Documents for OCR Processing")
 
-        with col2:
-            source_name = st.text_input("Source Name",
-                                        value=f"Reading {len(st.session_state.corrector.ocr_readings) + 1}")
-            confidence = st.slider("Confidence", 0, 100, 85)
+            # Check if OCR libraries are available
+            if not TESSERACT_AVAILABLE and not PYMUPDF_AVAILABLE:
+                st.error(
+                    "❌ OCR libraries not installed. Please install pytesseract and PyMuPDF to use file upload feature.")
+                st.code("pip install pytesseract PyMuPDF Pillow", language="bash")
+                st.info("After installation, switch to 'Paste Text Manually' to use the tool without OCR.")
+            else:
+                uploaded_files = st.file_uploader(
+                    "Choose image or PDF files",
+                    type=['jpg', 'jpeg', 'png', 'pdf', 'tiff', 'bmp'],
+                    accept_multiple_files=True,
+                    help="Upload multiple scans of the same document for best results"
+                )
 
-            if st.button("➕ Add Reading", type="primary"):
-                if ocr_text.strip():
-                    st.session_state.corrector.add_ocr_reading(
-                        ocr_text,
-                        source_name,
-                        confidence
-                    )
-                    st.success(f"✅ Added reading from '{source_name}'")
-                    st.rerun()
+                if uploaded_files:
+                    st.success(f"📁 {len(uploaded_files)} file(s) uploaded")
+
+                    col1, col2 = st.columns([1, 3])
+
+                    with col1:
+                        if st.button("🚀 Process with OCR", type="primary", use_container_width=True):
+                            progress_bar = st.progress(0)
+                            status_text = st.empty()
+
+                            for idx, uploaded_file in enumerate(uploaded_files):
+                                status_text.text(f"Processing {uploaded_file.name}...")
+
+                                try:
+                                    # Determine file type
+                                    file_type = uploaded_file.type
+
+                                    if file_type.startswith('image/'):
+                                        if not TESSERACT_AVAILABLE:
+                                            st.error(f"Cannot process {uploaded_file.name}: pytesseract not installed")
+                                            continue
+
+                                        # Process image
+                                        image = Image.open(uploaded_file)
+
+                                        # Perform OCR
+                                        ocr_text = pytesseract.image_to_string(image)
+
+                                        # Get confidence
+                                        data = pytesseract.image_to_data(image, output_type=pytesseract.Output.DICT)
+                                        confidences = [int(conf) for conf in data['conf'] if int(conf) > 0]
+                                        avg_confidence = np.mean(confidences) if confidences else 75
+
+                                    elif file_type == 'application/pdf':
+                                        if not PYMUPDF_AVAILABLE:
+                                            st.error(f"Cannot process {uploaded_file.name}: PyMuPDF not installed")
+                                            continue
+
+                                        # Process PDF
+                                        # Save temporarily
+                                        with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp_file:
+                                            tmp_file.write(uploaded_file.getvalue())
+                                            tmp_path = tmp_file.name
+
+                                        # Extract text
+                                        doc = fitz.open(tmp_path)
+                                        ocr_text = ""
+                                        for page in doc:
+                                            ocr_text += page.get_text() + "\n"
+                                        doc.close()
+
+                                        # Clean up
+                                        os.unlink(tmp_path)
+
+                                        avg_confidence = 85  # PDF text extraction is generally reliable
+
+                                    else:
+                                        st.warning(f"Unsupported file type: {file_type}")
+                                        continue
+
+                                    # Add to corrector
+                                    if ocr_text.strip():
+                                        st.session_state.corrector.add_ocr_reading(
+                                            ocr_text,
+                                            uploaded_file.name,
+                                            avg_confidence
+                                        )
+
+                                except Exception as e:
+                                    st.error(f"Error processing {uploaded_file.name}: {str(e)}")
+                                    st.info("If using Tesseract, make sure it's installed on your system")
+
+                                # Update progress
+                                progress_bar.progress((idx + 1) / len(uploaded_files))
+
+                            status_text.text("✅ All files processed!")
+                            st.success(f"Added {len(uploaded_files)} OCR readings")
+                            st.rerun()
+
+                    with col2:
+                        st.info(f"""
+                        **Files ready to process:**
+                        {chr(10).join([f"- {f.name} ({f.type})" for f in uploaded_files])}
+
+                        Click 'Process with OCR' to extract text automatically
+                        """)
+
+        else:  # Manual text input
+            st.markdown("### Paste OCR Text Manually")
+
+            col1, col2 = st.columns([3, 1])
+
+            with col1:
+                ocr_text = st.text_area(
+                    "OCR Text",
+                    height=150,
+                    placeholder="Paste OCR output here..."
+                )
+
+            with col2:
+                source_name = st.text_input("Source Name",
+                                            value=f"Reading {len(st.session_state.corrector.ocr_readings) + 1}")
+                confidence = st.slider("Confidence", 0, 100, 85)
+
+                if st.button("➕ Add Reading", type="primary"):
+                    if ocr_text.strip():
+                        st.session_state.corrector.add_ocr_reading(
+                            ocr_text,
+                            source_name,
+                            confidence
+                        )
+                        st.success(f"✅ Added reading from '{source_name}'")
+                        st.rerun()
 
         # Display current readings
         if st.session_state.corrector.ocr_readings:
@@ -569,49 +737,207 @@ def main():
                 st.plotly_chart(fig2, use_container_width=True)
 
     with tab4:
-        st.header("🎯 Quick Demo")
-        st.info("Try OCR Nova with sample data that simulates imperfect OCR readings")
+        st.header("🎯 Demo: Health Insurance Claim Form")
+        st.info("See how OCR Nova handles multiple imperfect readings of a CMS-1500 health insurance claim form")
 
-        sample_data = [
-            {
-                'text': "Invoice #12345: Total amount due $1,250.00 due Jan 15 2024",
-                'source': "Scan A",
-                'confidence': 92
-            },
-            {
-                'text': "INV-12345: Total arnount due $ 1250.00 due January l5 2024",
-                'source': "Scan B",
-                'confidence': 78
-            },
-            {
-                'text': "lnvoice # 12345: Total amount due $1,25O.00 due Jan 15 2O24",
-                'source': "Scan C",
-                'confidence': 85
-            }
-        ]
+        demo_option = st.radio(
+            "Choose Demo Type:",
+            ["Health Insurance Claim Form", "Simple Invoice Example"]
+        )
 
-        st.markdown("**Sample OCR Readings (with common OCR errors):**")
-        for sample in sample_data:
-            st.markdown(f"- **{sample['source']}** ({sample['confidence']}%): `{sample['text']}`")
+        if demo_option == "Health Insurance Claim Form":
+            st.markdown("### 📋 CMS-1500 Health Insurance Claim Form")
+            st.markdown("This demo simulates 3 different OCR scans of the same claim form with varying quality")
 
-        if st.button("🎮 Load and Process Demo Data"):
-            # Clear existing data
-            st.session_state.corrector = OCRCorrector()
+            # Three versions of the claim form with different OCR errors
+            sample_data = [
+                {
+                    'text': """HEALTH INSURANCE CLAIM FORM - CMS-1500
+Patient: Peter, John | DOB: 01/25/1998 | Sex: Male
+Insured: Peter, Henry | ID: 12345678
+Patient Address: 1st Avenue, Carson City, AZ 23212 | Phone: (123) 421-5321
+Insurance: Cigna Advantage | Policy Group: 2345678
 
-            # Add sample readings
+Other Insured: Peter, Liz | Policy: 3456789 | Insurance: Aetna Health
+
+Illness Date: 06/01/2025
+Unable to Work: 06/03/2025 to 06/07/2025
+Hospitalization: 06/03/2025 to 06/06/2025
+Referring Provider: Henry J | NPI: 323323
+
+Diagnosis Codes: ABC.1234, BCA.3231, MNM.1, PNO.322
+
+Services:
+1. Date: 06/01/2025 | Procedure: PR.123 | Modifiers: M1, M2 | Charges: $200.00 | Units: 1
+2. Date: 06/02/2025-06/04/2025 | Procedure: PR.321 | Modifier: M3 | Charges: $600.00 | Units: 3
+3. Date: 06/03/2025 | Procedure: PR.321 | Modifier: M4 | Charges: $500.00 | Units: 2
+
+Total Charges: $1,300.00
+Amount Paid: $400.00
+Balance Due: $900.00
+
+Provider: Henry | Tax ID: 323321321
+Service Location: 2nd Avenue, Phoenix, Arizona
+Patient Account: 9876543 | Date Signed: 06/08/2025""",
+                    'source': "High Quality Scanner",
+                    'confidence': 95
+                },
+                {
+                    'text': """HEALTH lNSURANCE CLAlM FORM - CMS-15OO
+Patient: Peter, John | D0B: Ol/25/l998 | Sex: Male
+lnsured: Peter, Henry | lD: l2345678
+Patient Address: lst Avenue, Carson City, AZ 232l2 | Phone: (l23) 42l-532l
+lnsurance: Cigna Advantage | Policy Group: 2345678
+
+0ther lnsured: Peter, Liz | Policy: 3456789 | lnsurance: Aetna Health
+
+lllness Date: O6/Ol/2O25
+Unable to Work: O6/O3/2O25 to O6/O7/2O25
+Hospitalization: O6/O3/2O25 to O6/O6/2O25
+Referring Provider: Henry J | NPl: 323323
+
+Diagnosis Codes: ABC.l234, BCA.323l, MNM.l, PN0.322
+
+Services:
+l. Date: O6/Ol/2O25 | Procedure: PR.l23 | Modifiers: Ml, M2 | Charges: $2OO.OO | Units: l
+2. Date: O6/O2/2O25-O6/O4/2O25 | Procedure: PR.32l | Modifier: M3 | Charges: $6OO.OO | Units: 3
+3. Date: O6/O3/2O25 | Procedure: PR.32l | Modifier: M4 | Charges: $5OO.OO | Units: 2
+
+Total Charges: $l,3OO.OO
+Amount Paid: $4OO.OO
+Balance Due: $9OO.OO
+
+Provider: Henry | Tax lD: 32332l32l
+Service Location: 2nd Avenue, Phoenix, Arizona
+Patient Account: 9876543 | Date Signed: O6/O8/2O25""",
+                    'source': "Mobile Phone Camera",
+                    'confidence': 72
+                },
+                {
+                    'text': """HEALTH INSURANCE CLAIM F0RM - CMS-1500
+Patient: Peter, John | DOB: 01/25/1998 | Sex: Male
+Insured: Peter, Henry | ID: 12345678
+Patient Address: 1st Avenue, Carson Clty, AZ 23212 | Phone: (123) 421-5321
+lnsurance: Cigna Advantage | Pollcy Group: 2345678
+
+Other Insured: Peter, Llz | Policy: 3456789 | Insurance: Aetna Health
+
+Illness Date: 06/01/2025
+Unable t0 Work: 06/03/2025 to 06/07/2025
+Hospitallzation: 06/03/2025 to 06/06/2025
+Referrlng Provider: Henry J | NPI: 323323
+
+Dlagnosis Codes: ABC.1234, BCA.3231, MNM.1, PNO.322
+
+Servlces:
+1. Date: 06/01/2025 | Procedure: PR.123 | Modlfiers: M1, M2 | Charges: $200.00 | Units: 1
+2. Date: 06/02/2025-06/04/2025 | Procedure: PR.321 | Modlfier: M3 | Charges: $600.00 | Unlts: 3
+3. Date: 06/03/2025 | Procedure: PR.321 | Modlfier: M4 | Charges: $500.00 | Units: 2
+
+Total Charges: $1,300.00
+Amount Pald: $400.00
+Balance Due: $900.00
+
+Provlder: Henry | Tax ID: 323321321
+Servlce Location: 2nd Avenue, Phoenix, Arizona
+Patlent Account: 9876543 | Date Signed: 06/08/2025""",
+                    'source': "Fax Machine",
+                    'confidence': 81
+                }
+            ]
+
+            st.markdown("**Common OCR Issues in These Readings:**")
+            st.markdown("- 🔴 Scanner 2: Confuses `I` with `l`, `0` with `O` (Mobile phone camera)")
+            st.markdown("- 🟡 Scanner 3: Random character substitutions `0`→`O`, `i`→`l` (Fax quality)")
+            st.markdown("- 🟢 Scanner 1: High quality but still needs validation")
+
+            with st.expander("👁️ View Sample Readings"):
+                for sample in sample_data:
+                    st.markdown(f"**{sample['source']}** - Confidence: {sample['confidence']}%")
+                    st.text(sample['text'][:400] + "...")
+                    st.markdown("---")
+
+        else:  # Simple Invoice Example
+            sample_data = [
+                {
+                    'text': "Invoice #12345: Total amount due $1,250.00 due Jan 15 2024",
+                    'source': "Scan A",
+                    'confidence': 92
+                },
+                {
+                    'text': "INV-12345: Total arnount due $ 1250.00 due January l5 2024",
+                    'source': "Scan B",
+                    'confidence': 78
+                },
+                {
+                    'text': "lnvoice # 12345: Total amount due $1,25O.00 due Jan 15 2O24",
+                    'source': "Scan C",
+                    'confidence': 85
+                }
+            ]
+
+            st.markdown("**Sample OCR Readings (with common OCR errors):**")
             for sample in sample_data:
-                st.session_state.corrector.add_ocr_reading(
-                    sample['text'],
-                    sample['source'],
-                    sample['confidence']
-                )
+                st.markdown(f"- **{sample['source']}** ({sample['confidence']}%): `{sample['text']}`")
 
-            # Process
-            st.session_state.corrector.process_and_correct(similarity_threshold)
-            st.session_state.processed = True
+        col1, col2 = st.columns(2)
 
-            st.success("✅ Demo data loaded and processed!")
-            st.rerun()
+        with col1:
+            if st.button("🎮 Load and Process Demo Data", type="primary", use_container_width=True):
+                # Clear existing data
+                st.session_state.corrector = OCRCorrector()
+
+                # Add sample readings
+                for sample in sample_data:
+                    st.session_state.corrector.add_ocr_reading(
+                        sample['text'],
+                        sample['source'],
+                        sample['confidence']
+                    )
+
+                # Process
+                st.session_state.corrector.process_and_correct(similarity_threshold)
+                st.session_state.processed = True
+
+                st.success("✅ Demo data loaded and processed!")
+                st.rerun()
+
+        with col2:
+            if st.button("📊 View in Process Tab", use_container_width=True):
+                st.info("Switch to the 'Process & Correct' tab to see results")
+
+        # Show benefits
+        st.markdown("---")
+        st.markdown("### 🎯 What OCR Nova Does:")
+
+        col1, col2, col3 = st.columns(3)
+
+        with col1:
+            st.markdown("""
+            **🔧 Fixes Common Errors**
+            - Character confusion (I/l, 0/O)
+            - Spacing issues
+            - Number formatting
+            - Line breaks
+            """)
+
+        with col2:
+            st.markdown("""
+            **🤝 Merges Readings**
+            - Combines multiple scans
+            - Votes on best version
+            - Increases confidence
+            - Reduces redundancy
+            """)
+
+        with col3:
+            st.markdown("""
+            **✨ Produces Clean Output**
+            - Single corrected version
+            - Higher accuracy
+            - Structured format
+            - Ready to use
+            """)
 
 
 if __name__ == "__main__":
